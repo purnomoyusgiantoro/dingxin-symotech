@@ -4,7 +4,9 @@ import ftplib
 import ssl
 import time
 import urllib.request
+import urllib.error
 import re
+import io
 
 def create_ftps_client(server, user, pwd):
     ftps = ftplib.FTP_TLS()
@@ -27,7 +29,43 @@ def main():
     print("✅ FTPS Authentication successful.")
 
     base_remote = "dingxin.symotech.web.id"
-    
+
+    def redact_secrets(text):
+        return re.sub(
+            r"(PASSWORD|SECRET|TOKEN|APP_KEY)=[^\s]+",
+            r"\1=[REDACTED]",
+            text,
+            flags=re.IGNORECASE,
+        )
+
+    def print_remote_log_tail(client, remote_path, max_lines=50):
+        buf = io.BytesIO()
+        try:
+            client.retrbinary(f"RETR {remote_path}", buf.write)
+            raw = buf.getvalue().decode("utf-8", errors="replace")
+            lines = raw.splitlines()
+            tail = "\n".join(lines[-max_lines:])
+            print(f"\n--- [LOG TAIL] {remote_path} (total {len(lines)} lines, showing last {min(len(lines), max_lines)}) ---")
+            print(redact_secrets(tail))
+        except Exception as e:
+            print(f"  [Log Notice] {remote_path}: {e}")
+
+    # 0. Diagnostic: inspect cPanel error_log and Laravel logs before uploading
+    print("\n🔍 Memeriksa log error di server sebelum upload...")
+    print_remote_log_tail(ftps, f"{base_remote}/error_log", 50)
+    print_remote_log_tail(ftps, f"{base_remote}/public/error_log", 50)
+    print_remote_log_tail(ftps, f"{base_remote}/storage/logs/laravel.log", 50)
+    try:
+        log_items = ftps.nlst(f"{base_remote}/storage/logs")
+        daily_logs = sorted(
+            [item for item in log_items if re.search(r"laravel-.*\.log$", item)],
+            reverse=True,
+        )
+        if daily_logs:
+            print_remote_log_tail(ftps, daily_logs[0], 50)
+    except Exception as e:
+        print(f"  [Log Notice] storage/logs list: {e}")
+
     # 1. Clean stale cache files so Laravel immediately reads new routes & views
     for sub in ["bootstrap/cache", "storage/framework/views"]:
         target_dir = f"{base_remote}/{sub}"
@@ -126,22 +164,32 @@ def main():
     print("\n✅ Seluruh berkas source code berhasil diunggah ke cPanel!")
 
     # 3. Health check verification
-    print("\n🩺 Melakukan verifikasi produksi ke https://dingxin.symotech.web.id/...")
+    print("\n🩺 Melakukan verifikasi produksi ke https://dingxin.symotech.web.id/ dan /admin/login...")
     time.sleep(5)
-    try:
-        req = urllib.request.Request(
-            "https://dingxin.symotech.web.id/",
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            content = resp.read().decode("utf-8", errors="ignore")
-            title_m = re.search(r"<title>(.*?)</title>", content, re.IGNORECASE)
-            title = title_m.group(1) if title_m else "No title found"
-            print(f"Status HTTP: {resp.status}")
-            print(f"Page Title: {title}")
-            print("🎉 VERIFIKASI BERHASIL: Portal Dingxin sudah merespons di production!")
-    except Exception as e:
-        print(f"Health check notice: {e}")
+    for url in [
+        "https://dingxin.symotech.web.id/",
+        "https://dingxin.symotech.web.id/admin/login",
+    ]:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read()
+                content = body.decode("utf-8", errors="ignore")
+                title_m = re.search(r"<title>(.*?)</title>", content, re.IGNORECASE)
+                title = title_m.group(1) if title_m else "No title found"
+                print(f"[{url}] Status HTTP: {resp.status} | Final URL: {resp.geturl()} | Length: {len(body)} | Title: {title}")
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")[:500]
+            except Exception:
+                pass
+            print(f"[{url}] ❌ HTTP Error {e.code}: {e.reason} | Length: {len(err_body)} | Snippet: {err_body}")
+        except Exception as e:
+            print(f"[{url}] Health check notice: {e}")
 
 if __name__ == "__main__":
     main()
